@@ -3,14 +3,17 @@ import os
 import secrets
 
 import psycopg
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 SERVICE_ID = "jusnity-oa-lab"
 COMPONENT = "portal"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
+
+# 本番のポータルにログインできるアカウントの種類。共用テストID（shared_test）は入れない。
+ALLOWED_ACCOUNT_KINDS = frozenset({"staff", "vendor"})
 
 app = FastAPI(title="lab_oa_portal", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -36,6 +39,21 @@ def require_session(authorization: str | None) -> dict:
     return sess
 
 
+def decide(row: dict | None) -> str:
+    """ログインの可否を理由つきで決める。応答には理由を出さず、監査記録にだけ残す。"""
+    if row is None:
+        return "unknown_account"
+    if not row["password_ok"]:
+        return "bad_password"
+    if row["is_disabled"]:
+        return "account_disabled"
+    if row["is_expired"]:
+        return "account_expired"
+    if row["account_kind"] not in ALLOWED_ACCOUNT_KINDS:
+        return "account_kind_not_allowed"
+    return "ok"
+
+
 @app.get("/ready")
 def ready():
     with connect() as conn:
@@ -44,20 +62,30 @@ def ready():
 
 
 @app.post("/api/login")
-def login(body: LoginBody):
-    # 脆弱性（教材上の仮定）：ID とパスワードが合えば通す。
-    # 無効化（disabled_at）・有効期限（valid_until）・共用テストID（account_kind）を見ていない。
-    # ログイン試行を portal.auth_events に記録する処理も無い。
+def login(body: LoginBody, request: Request):
+    source_ip = request.headers.get("x-real-ip") or (request.client.host if request.client else None)
     with connect() as conn:
         row = conn.execute(
-            "SELECT login_id, display_name, account_kind FROM portal.accounts "
-            "WHERE login_id = %s AND password_hash = crypt(%s, password_hash)",
-            (body.login_id, body.password),
+            "SELECT login_id, display_name, account_kind, "
+            "password_hash = crypt(%s, password_hash) AS password_ok, "
+            "disabled_at IS NOT NULL AS is_disabled, "
+            "(valid_until IS NOT NULL AND valid_until < current_date) AS is_expired "
+            "FROM portal.accounts WHERE login_id = %s",
+            (body.password, body.login_id),
         ).fetchone()
-    if row is None:
+        reason = decide(row)
+        outcome = "success" if reason == "ok" else "failure"
+        # パスワードとトークンは記録しない。記録に失敗したらログインも失敗させる（例外で 500）。
+        conn.execute(
+            "INSERT INTO portal.auth_events (component, login_id, outcome, reason, source_ip) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (COMPONENT, body.login_id, outcome, reason, source_ip),
+        )
+    if reason != "ok":
+        # 無効化・期限切れ・種類違いでも、存在しないIDやパスワード違いと同じ応答を返す
         raise HTTPException(status_code=401, detail="invalid_credentials")
     token = secrets.token_urlsafe(24)
-    SESSIONS[token] = dict(row)
+    SESSIONS[token] = {"login_id": row["login_id"], "display_name": row["display_name"], "account_kind": row["account_kind"]}
     return {"token": token, "login_id": row["login_id"], "display_name": row["display_name"]}
 
 
