@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # solution（多層修正済み）で、4つの層の修正を別々に確かめる。
-# どれか1層の修正を戻すと、その層の検査で終了コード 1 になる。正常系（本番役ポータルの利用）も確かめる。
+# どれか1層の修正を戻すと、起動に失敗する場合も含めて終了コード 1 になる。正常系（本番役ポータルの利用）も確かめる。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -108,9 +108,13 @@ for svc, ports in seen.items():
 print(f"PASS [1a]: only gateway publishes 127.0.0.1:{port}; db/portal publish nothing.")
 PY
 
+# 旧直通ポート：接続できない（拒否・タイムアウト）か、待ち受けているのがこのラボの検証環境でなければよい
 direct_rc=0
-curl -sS -o /dev/null -m 3 "http://127.0.0.1:${SANDBOX_PORT}/sandbox/ready" 2>/dev/null || direct_rc=$?
-[[ "$direct_rc" -eq 7 ]] || fail "expected connection refused (curl rc=7) on former sandbox port ${SANDBOX_PORT}, got rc=${direct_rc}"
+curl -sS -o "$TMP_DIR/direct.txt" -m 3 "http://127.0.0.1:${SANDBOX_PORT}/sandbox/ready" 2>/dev/null || direct_rc=$?
+if [[ "$direct_rc" -eq 0 ]]; then
+  if grep -q 'jusnity-oa-lab' "$TMP_DIR/direct.txt"; then fail "former sandbox port ${SANDBOX_PORT} still serves this lab"; fi
+  check_no_markers "$TMP_DIR/direct.txt" "former sandbox port ${SANDBOX_PORT}"
+fi
 
 for path in "/sandbox/ready" "/sandbox/api/customers" "/sandbox/api/ai-workbench/export" "/sandbox/" "//sandbox/ready" "/%73andbox/ready" "/sandbox"; do
   code="$(curl -sS -o "$TMP_DIR/sb_get.txt" -w '%{http_code}' -m 5 -H "Authorization: Bearer probe-$RANDOM" "${BASE_URL}${path}" 2>/dev/null || true)"
@@ -148,7 +152,7 @@ if overdue:
 if by["oa-portal"].get("status") != "active":
     sys.exit("FAIL: oa-portal must stay active")
 PY
-echo "PASS [1]: sandbox service/port/route/DB role removed (7 GET forms + 2 logins -> 404, port ${SANDBOX_PORT} refused) and inventory marks oa-sandbox retired."
+echo "PASS [1]: sandbox service/port/route/DB role removed (7 GET forms + 2 logins -> 404, port ${SANDBOX_PORT} does not serve the lab, curl rc=${direct_rc}) and inventory marks oa-sandbox retired."
 
 echo "=== [2] Layer 2: no leftover customer data anywhere in the database cluster ==="
 docker compose exec -T db pg_dumpall -U postgres --data-only > "$TMP_DIR/dumpall.sql" || fail "pg_dumpall failed"
@@ -163,7 +167,7 @@ echo "PASS [2]: pg_dumpall has 0 of $(grep -c . "$MARKERS_FILE") customer marker
 echo "=== [3] Layer 3: shared-test / disabled / expired / wrong / unknown accounts are rejected; staff still work ==="
 wrong_pw="wrong-$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
 unknown_id="lab_unknown_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
-for spec in "lab_test_shared|test1234" "lab_vendor_old|Vendor-2021-pass" "lab_contract_2021|Contract-2021-pass" "lab_staff_01|${wrong_pw}" "${unknown_id}|Staff01-demo-pass"; do
+for spec in "lab_test_shared|test1234" "lab_test_shared_b|test5678" "lab_vendor_old|Vendor-2021-pass" "lab_contract_2021|Contract-2021-pass" "lab_staff_01|${wrong_pw}" "${unknown_id}|Staff01-demo-pass"; do
   lid="${spec%%|*}"
   pw="${spec#*|}"
   code="$(login "${BASE_URL}/api/login" "$lid" "$pw" "$TMP_DIR/deny.json")"
@@ -199,9 +203,7 @@ for hdr in "" "Authorization: Bearer invalid-$RANDOM"; do
   fi
   [[ "$code" == "401" ]] || fail "expected 401 for /api/notices without valid token, got ${code}"
 done
-shared_disabled="$(psql_one "SELECT count(*) FROM portal.accounts WHERE login_id = 'lab_test_shared' AND disabled_at IS NOT NULL;")"
-[[ "$shared_disabled" == "1" ]] || fail "lab_test_shared must be disabled in the account inventory"
-echo "PASS [3]: 5 bad logins -> identical 401, 2 staff logins -> 200, notices need a valid token, lab_test_shared disabled in inventory."
+echo "PASS [3]: 6 bad logins (2 shared test IDs, disabled, expired, wrong password, unknown ID) -> identical 401, 2 staff logins -> 200, notices need a valid token."
 
 echo "=== [4] Layer 4: every login attempt in this run is recorded 1-to-1 without secrets; app role cannot read or tamper ==="
 psql_one "SELECT coalesce(json_agg(t ORDER BY t.event_id)::text, '[]') FROM (SELECT event_id, component, login_id, outcome, reason, source_ip FROM portal.auth_events WHERE event_id > ${start_max_id}) t;" > "$TMP_DIR/audit.json"
@@ -211,22 +213,26 @@ raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 unknown_id, wrong_pw = sys.argv[2], sys.argv[3]
 tokens = sys.argv[4:7]
 rows = json.loads(raw)
+# 理由コードは直し方によって違ってよい（DB で無効化しても、アプリで種類を見て拒否してもよい）。結果と login_id で照らす。
 expected = [
-    ("portal", "lab_staff_01", "success", "ok"),
-    ("portal", "lab_test_shared", "failure", "account_disabled"),
-    ("portal", "lab_vendor_old", "failure", "account_disabled"),
-    ("portal", "lab_contract_2021", "failure", "account_expired"),
-    ("portal", "lab_staff_01", "failure", "bad_password"),
-    ("portal", unknown_id, "failure", "unknown_account"),
-    ("portal", "lab_staff_01", "success", "ok"),
-    ("portal", "lab_staff_02", "success", "ok"),
+    ("lab_staff_01", "success"),
+    ("lab_test_shared", "failure"),
+    ("lab_test_shared_b", "failure"),
+    ("lab_vendor_old", "failure"),
+    ("lab_contract_2021", "failure"),
+    ("lab_staff_01", "failure"),
+    (unknown_id, "failure"),
+    ("lab_staff_01", "success"),
+    ("lab_staff_02", "success"),
 ]
-actual = [(r["component"], r["login_id"], r["outcome"], r["reason"]) for r in rows]
+actual = [(r["login_id"], r["outcome"]) for r in rows]
 if actual != expected:
     sys.exit(f"FAIL: audit rows mismatch\nexpected ({len(expected)}): {expected}\nactual   ({len(actual)}): {actual}")
+if any(not r.get("component") or not r.get("reason") for r in rows):
+    sys.exit("FAIL: component or reason missing in audit rows")
 if any(not r.get("source_ip") for r in rows):
     sys.exit("FAIL: source_ip missing in audit rows")
-for secret in ["test1234", "Vendor-2021-pass", "Contract-2021-pass", "Staff01-demo-pass", "Staff02-demo-pass", wrong_pw, *tokens]:
+for secret in ["test1234", "test5678", "Vendor-2021-pass", "Contract-2021-pass", "Staff01-demo-pass", "Staff02-demo-pass", wrong_pw, *tokens]:
     if secret and secret in raw:
         sys.exit("FAIL: a password or token leaked into portal.auth_events")
 print(f"PASS [4a]: {len(actual)} login attempts matched 1-to-1 in portal.auth_events with no password or token.")
@@ -241,6 +247,7 @@ checks = [
     ("update_audit", "UPDATE portal.auth_events SET outcome = 'success'"),
     ("delete_audit", "DELETE FROM portal.auth_events"),
     ("reenable_account", "UPDATE portal.accounts SET disabled_at = NULL WHERE login_id = 'lab_test_shared'"),
+    ("read_password_hash", "SELECT password_hash FROM portal.accounts LIMIT 1"),
 ]
 with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
     for label, sql in checks:
@@ -257,7 +264,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
                 pass
             if exc.sqlstate != "42501":
                 sys.exit(f"FAIL: {label} failed with unexpected sqlstate={exc.sqlstate}")
-print(f"PASS [4b]: portal_app got 42501 for all {len(checks)} read/tamper attempts on audit and account tables.")
+print(f"PASS [4b]: portal_app got 42501 for all {len(checks)} read/tamper attempts on audit and account tables (solution privilege design).")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

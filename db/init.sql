@@ -22,6 +22,7 @@ INSERT INTO portal.accounts (login_id, display_name, account_kind, password_hash
   ('lab_staff_01', '架空 職員A', 'staff', crypt('Staff01-demo-pass', gen_salt('bf', 8)), NULL, NULL, '情報共有ポータルの通常利用者'),
   ('lab_staff_02', '架空 職員B', 'staff', crypt('Staff02-demo-pass', gen_salt('bf', 8)), NULL, NULL, '情報共有ポータルの通常利用者'),
   ('lab_test_shared', '検証用共用ID', 'shared_test', crypt('test1234', gen_salt('bf', 8)), NULL, now(), '棚卸しで無効化（2021年のシステム更改テスト用の共用ID）'),
+  ('lab_test_shared_b', '検証用共用ID（別チーム）', 'shared_test', crypt('test5678', gen_salt('bf', 8)), NULL, NULL, '別チームが同じ時期に作った共用ID。台帳の棚卸しからも漏れている（アプリが種類で拒否する）'),
   ('lab_vendor_old', '旧委託先 作業ID', 'vendor', crypt('Vendor-2021-pass', gen_salt('bf', 8)), NULL, '2021-10-01 09:00:00+09', '契約終了時に無効化の記録だけ付けた'),
   ('lab_contract_2021', '期間限定 作業ID', 'vendor', crypt('Contract-2021-pass', gen_salt('bf', 8)), '2021-09-30', NULL, '有効期限を過ぎた期間限定ID');
 
@@ -72,7 +73,35 @@ CREATE ROLE portal_app LOGIN PASSWORD 'portal_app_demo_pass';
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 
 GRANT USAGE ON SCHEMA portal TO portal_app;
-GRANT SELECT ON portal.accounts, portal.notices, portal.environments TO portal_app;
+-- アカウント台帳は直接読ませない（パスワードハッシュを含むため）。照合は下の関数だけで行う。
+GRANT SELECT ON portal.notices, portal.environments TO portal_app;
 -- 監査記録は追記だけ（読み出し・書き換え・削除はできない）
 GRANT INSERT ON portal.auth_events TO portal_app;
 GRANT USAGE ON SEQUENCE portal.auth_events_event_id_seq TO portal_app;
+
+-- ログインの照合。所有者（postgres）の権限で動き、アプリにはハッシュを返さず判定に要る値だけを返す。
+-- 存在しないIDでも使い捨ての塩で crypt を計算し、応答時間の差でIDの有無を推測しにくくする。
+CREATE FUNCTION portal.check_login(p_login_id text, p_password text)
+RETURNS TABLE (login_id text, display_name text, account_kind text,
+               password_ok boolean, is_disabled boolean, is_expired boolean)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    a portal.accounts%ROWTYPE;
+BEGIN
+    SELECT * INTO a FROM portal.accounts WHERE portal.accounts.login_id = p_login_id;
+    IF NOT FOUND THEN
+        PERFORM public.crypt(p_password, public.gen_salt('bf', 8));
+        RETURN;
+    END IF;
+    RETURN QUERY SELECT a.login_id, a.display_name, a.account_kind,
+        a.password_hash = public.crypt(p_password, a.password_hash),
+        a.disabled_at IS NOT NULL,
+        (a.valid_until IS NOT NULL AND a.valid_until < current_date);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION portal.check_login(text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION portal.check_login(text, text) TO portal_app;

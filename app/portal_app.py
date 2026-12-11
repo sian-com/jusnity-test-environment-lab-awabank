@@ -65,13 +65,11 @@ def ready():
 def login(body: LoginBody, request: Request):
     source_ip = request.headers.get("x-real-ip") or (request.client.host if request.client else None)
     with connect() as conn:
+        # 照合は DB の関数に任せる（アプリ用ロールはパスワードハッシュを読めない）
         row = conn.execute(
-            "SELECT login_id, display_name, account_kind, "
-            "password_hash = crypt(%s, password_hash) AS password_ok, "
-            "disabled_at IS NOT NULL AS is_disabled, "
-            "(valid_until IS NOT NULL AND valid_until < current_date) AS is_expired "
-            "FROM portal.accounts WHERE login_id = %s",
-            (body.password, body.login_id),
+            "SELECT login_id, display_name, account_kind, password_ok, is_disabled, is_expired "
+            "FROM portal.check_login(%s, %s)",
+            (body.login_id, body.password),
         ).fetchone()
         reason = decide(row)
         outcome = "success" if reason == "ok" else "failure"
