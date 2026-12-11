@@ -23,6 +23,7 @@ INSERT INTO portal.accounts (login_id, display_name, account_kind, password_hash
   ('lab_staff_01', '架空 職員A', 'staff', crypt('Staff01-demo-pass', gen_salt('bf', 8)), NULL, NULL, '情報共有ポータルの通常利用者'),
   ('lab_staff_02', '架空 職員B', 'staff', crypt('Staff02-demo-pass', gen_salt('bf', 8)), NULL, NULL, '情報共有ポータルの通常利用者'),
   ('lab_test_shared', '検証用共用ID', 'shared_test', crypt('test1234', gen_salt('bf', 8)), NULL, NULL, '2021年のシステム更改テスト用に作った共用ID。開発完了後も残っている'),
+  ('lab_test_shared_b', '検証用共用ID（別チーム）', 'shared_test', crypt('test5678', gen_salt('bf', 8)), NULL, NULL, '別チームが同じ時期に作った共用ID。台帳の棚卸しからも漏れている'),
   ('lab_vendor_old', '旧委託先 作業ID', 'vendor', crypt('Vendor-2021-pass', gen_salt('bf', 8)), NULL, '2021-10-01 09:00:00+09', '契約終了時に無効化の記録だけ付けた'),
   ('lab_contract_2021', '期間限定 作業ID', 'vendor', crypt('Contract-2021-pass', gen_salt('bf', 8)), '2021-09-30', NULL, '有効期限を過ぎた期間限定ID');
 

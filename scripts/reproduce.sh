@@ -83,7 +83,7 @@ pre_audit="$(audit_count)"
 code="$(login "${BASE_URL}/sandbox/api/login" lab_test_shared test1234 "$TMP_DIR/sb_login.json")"
 [[ "$code" == "200" ]] || fail "expected shared test account to log in to sandbox, got ${code}"
 shared_token="$(json_field "$TMP_DIR/sb_login.json" token)" || fail "sandbox login returned no token"
-for spec in "lab_test_shared:test1234" "lab_vendor_old:Vendor-2021-pass" "lab_contract_2021:Contract-2021-pass"; do
+for spec in "lab_test_shared:test1234" "lab_test_shared_b:test5678" "lab_vendor_old:Vendor-2021-pass" "lab_contract_2021:Contract-2021-pass"; do
   lid="${spec%%:*}"
   pw="${spec#*:}"
   code="$(login "${BASE_URL}/api/login" "$lid" "$pw" "$TMP_DIR/acc_login.json")"
@@ -93,7 +93,7 @@ done
 wrong_pw="wrong-$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
 code="$(login "${BASE_URL}/api/login" lab_staff_01 "$wrong_pw" "$TMP_DIR/bad_login.json")"
 [[ "$code" == "401" ]] || fail "expected wrong password to be rejected with 401, got ${code}"
-echo "REPRODUCED Layer 3: lab_test_shared (shared test ID), lab_vendor_old (disabled_at set) and lab_contract_2021 (valid_until passed) all received tokens."
+echo "REPRODUCED Layer 3: lab_test_shared and lab_test_shared_b (shared test IDs), lab_vendor_old (disabled_at set) and lab_contract_2021 (valid_until passed) all received tokens."
 
 echo "=== [3] Layer 2: customer data left in the sandbox is readable (list API and AI-work export) ==="
 code="$(curl -sS -o "$TMP_DIR/customers.json" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${shared_token}" "${BASE_URL}/sandbox/api/customers" || true)"
@@ -122,6 +122,6 @@ PY
 echo "=== [4] Layer 4: none of the login attempts above were recorded ==="
 post_audit="$(audit_count)"
 [[ "$post_audit" == "$pre_audit" ]] || fail "expected no new rows in portal.auth_events on vulnerable main (pre=${pre_audit}, post=${post_audit})"
-echo "REPRODUCED Layer 4: 6 login attempts (5 succeeded, 1 failed) left 0 rows in portal.auth_events."
+echo "REPRODUCED Layer 4: 6 login attempts after the baseline (5 succeeded, 1 failed) left 0 rows in portal.auth_events."
 
 echo "ALL VULNERABILITY REPRODUCTION CHECKS PASSED"
