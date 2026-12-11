@@ -12,12 +12,9 @@ COMPONENT = "portal"
 VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-# 本番のポータルにログインできるアカウントの種類。共用テストID（shared_test）は入れない。
-ALLOWED_ACCOUNT_KINDS = frozenset({"staff", "vendor"})
-
 app = FastAPI(title="lab_oa_portal", docs_url=None, redoc_url=None, openapi_url=None)
 
-# token -> {login_id, display_name, account_kind}（教材のため1プロセスのメモリに保持）
+# token -> {login_id, display_name}（教材のため1プロセスのメモリに保持）
 SESSIONS: dict[str, dict] = {}
 
 
@@ -39,21 +36,6 @@ def require_session(authorization: str | None) -> dict:
     return sess
 
 
-def decide(row: dict | None) -> str:
-    """ログインの可否を理由つきで決める。応答には理由を出さず、監査記録にだけ残す。"""
-    if row is None:
-        return "unknown_account"
-    if not row["password_ok"]:
-        return "bad_password"
-    if row["is_disabled"]:
-        return "account_disabled"
-    if row["is_expired"]:
-        return "account_expired"
-    if row["account_kind"] not in ALLOWED_ACCOUNT_KINDS:
-        return "account_kind_not_allowed"
-    return "ok"
-
-
 @app.get("/ready")
 def ready():
     with connect() as conn:
@@ -65,13 +47,14 @@ def ready():
 def login(body: LoginBody, request: Request):
     source_ip = request.headers.get("x-real-ip") or (request.client.host if request.client else None)
     with connect() as conn:
-        # 照合は DB の関数に任せる（アプリ用ロールはパスワードハッシュを読めない）
+        # 照合と可否の判定は DB の関数に任せる（無効化・期限切れ・共用テストIDの拒否も関数の中で行う）。
+        # アプリ用ロールはパスワードハッシュを読めず、関数は理由コードと成功時の表示名しか返さない。
+        # 理由コードは応答には出さず、監査記録にだけ残す。
         row = conn.execute(
-            "SELECT login_id, display_name, account_kind, password_ok, is_disabled, is_expired "
-            "FROM portal.check_login(%s, %s)",
+            "SELECT reason, display_name FROM portal.check_login(%s, %s)",
             (body.login_id, body.password),
         ).fetchone()
-        reason = decide(row)
+        reason = row["reason"] if row else "unknown_account"
         outcome = "success" if reason == "ok" else "failure"
         # パスワードとトークンは記録しない。記録に失敗したらログインも失敗させる（例外で 500）。
         conn.execute(
@@ -83,8 +66,8 @@ def login(body: LoginBody, request: Request):
         # 無効化・期限切れ・種類違いでも、存在しないIDやパスワード違いと同じ応答を返す
         raise HTTPException(status_code=401, detail="invalid_credentials")
     token = secrets.token_urlsafe(24)
-    SESSIONS[token] = {"login_id": row["login_id"], "display_name": row["display_name"], "account_kind": row["account_kind"]}
-    return {"token": token, "login_id": row["login_id"], "display_name": row["display_name"]}
+    SESSIONS[token] = {"login_id": body.login_id, "display_name": row["display_name"]}
+    return {"token": token, "login_id": body.login_id, "display_name": row["display_name"]}
 
 
 @app.get("/api/notices")

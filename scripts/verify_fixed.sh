@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # solution（多層修正済み）で、4つの層の修正を別々に確かめる。
 # どれか1層の修正を戻すと、起動に失敗する場合も含めて終了コード 1 になる。正常系（本番役ポータルの利用）も確かめる。
-set -euo pipefail
+# 途中のコマンド（psql・docker compose exec など）が失敗したときも、終了コード 1 にそろえる。
+set -Eeuo pipefail
+trap 'echo "FAIL: unexpected command failure at line ${LINENO}" >&2; exit 1' ERR
 
 cd "$(dirname "$0")/.."
 PORT="${LAB_PORT:-21020}"
@@ -107,6 +109,20 @@ for svc, ports in seen.items():
         sys.exit(f"FAIL: {svc} publishes host ports: {published}")
 print(f"PASS [1a]: only gateway publishes 127.0.0.1:{port}; db/portal publish nothing.")
 PY
+
+# solution の設計：db は internal: true のネットワークだけにつなぐ（外部へ出る経路から切り離す）
+db_cid=""
+for cid in $cids; do
+  if [[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$cid")" == "db" ]]; then db_cid="$cid"; fi
+done
+[[ -n "$db_cid" ]] || fail "db container is not running"
+db_nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$db_cid")"
+[[ -n "${db_nets// /}" ]] || fail "db container is attached to no network"
+for net in $db_nets; do
+  internal="$(docker network inspect -f '{{.Internal}}' "$net")"
+  [[ "$internal" == "true" ]] || fail "db is attached to non-internal network ${net} (solution keeps db on internal networks only)"
+done
+echo "PASS [1b]: db is attached only to internal networks (${db_nets% })."
 
 # 旧直通ポート：接続できない（拒否・タイムアウト）か、待ち受けているのがこのラボの検証環境でなければよい
 direct_rc=0
@@ -264,7 +280,22 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
                 pass
             if exc.sqlstate != "42501":
                 sys.exit(f"FAIL: {label} failed with unexpected sqlstate={exc.sqlstate}")
-print(f"PASS [4b]: portal_app got 42501 for all {len(checks)} read/tamper attempts on audit and account tables (solution privilege design).")
+    # 照合関数は理由コードと成功時の表示名だけを返し、失敗時にアカウントの種類や状態を漏らさない
+    probes = [
+        ("lab_test_shared_b", "wrong-probe", ("bad_password", None)),
+        ("lab_vendor_old", "wrong-probe", ("bad_password", None)),
+        ("lab_test_shared_b", "test5678", ("account_kind_not_allowed", None)),
+        ("lab_staff_01", "Staff01-demo-pass", ("ok", "架空 職員A")),
+    ]
+    for lid, pw, want in probes:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM portal.check_login(%s, %s)", (lid, pw))
+            cols = [d.name for d in cur.description]
+            rows = cur.fetchall()
+        if cols != ["reason", "display_name"] or [tuple(r) for r in rows] != [want]:
+            sys.exit(f"FAIL: portal.check_login({lid}) returned columns={cols} rows={rows}; expected only {want}")
+print(f"PASS [4b]: portal_app got 42501 for all {len(checks)} read/tamper attempts on audit and account tables, "
+      f"and portal.check_login returned only a reason code (plus display name on success) for {len(probes)} probes (solution privilege design).")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

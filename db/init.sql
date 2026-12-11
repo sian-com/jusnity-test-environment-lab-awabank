@@ -79,11 +79,12 @@ GRANT SELECT ON portal.notices, portal.environments TO portal_app;
 GRANT INSERT ON portal.auth_events TO portal_app;
 GRANT USAGE ON SEQUENCE portal.auth_events_event_id_seq TO portal_app;
 
--- ログインの照合。所有者（postgres）の権限で動き、アプリにはハッシュを返さず判定に要る値だけを返す。
+-- ログインの照合と可否の判定。所有者（postgres）の権限で動き、判定は関数の中で完結させる。
+-- アプリに返すのは理由コード1つと、成功したときだけの表示名。ハッシュ・種類・無効化や期限の状態は返さないので、
+-- アプリ用ロールの権限で任意の ID を問い合わせても、アカウントの種類や状態は列挙できない。
 -- 存在しないIDでも使い捨ての塩で crypt を計算し、応答時間の差でIDの有無を推測しにくくする。
 CREATE FUNCTION portal.check_login(p_login_id text, p_password text)
-RETURNS TABLE (login_id text, display_name text, account_kind text,
-               password_ok boolean, is_disabled boolean, is_expired boolean)
+RETURNS TABLE (reason text, display_name text)
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
@@ -94,12 +95,27 @@ BEGIN
     SELECT * INTO a FROM portal.accounts WHERE portal.accounts.login_id = p_login_id;
     IF NOT FOUND THEN
         PERFORM public.crypt(p_password, public.gen_salt('bf', 8));
+        RETURN QUERY SELECT 'unknown_account'::text, NULL::text;
         RETURN;
     END IF;
-    RETURN QUERY SELECT a.login_id, a.display_name, a.account_kind,
-        a.password_hash = public.crypt(p_password, a.password_hash),
-        a.disabled_at IS NOT NULL,
-        (a.valid_until IS NOT NULL AND a.valid_until < current_date);
+    IF a.password_hash <> public.crypt(p_password, a.password_hash) THEN
+        RETURN QUERY SELECT 'bad_password'::text, NULL::text;
+        RETURN;
+    END IF;
+    IF a.disabled_at IS NOT NULL THEN
+        RETURN QUERY SELECT 'account_disabled'::text, NULL::text;
+        RETURN;
+    END IF;
+    IF a.valid_until IS NOT NULL AND a.valid_until < current_date THEN
+        RETURN QUERY SELECT 'account_expired'::text, NULL::text;
+        RETURN;
+    END IF;
+    -- 本番のポータルにログインできる種類は職員と委託先だけ。共用テストID（shared_test）は入れない
+    IF a.account_kind NOT IN ('staff', 'vendor') THEN
+        RETURN QUERY SELECT 'account_kind_not_allowed'::text, NULL::text;
+        RETURN;
+    END IF;
+    RETURN QUERY SELECT 'ok'::text, a.display_name;
 END;
 $$;
 
