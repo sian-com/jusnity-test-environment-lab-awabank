@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # main（脆弱性のある構成）で、4つの構造上の問題がそのまま再現することを確かめる。
-# 期待どおりでない応答が1件でもあれば終了コード 1 で止まる。
-set -euo pipefail
+# 期待どおりでない応答が1件でもあるか、途中のコマンド（psql など）が失敗すれば、終了コード 1 で止まる。
+set -Eeuo pipefail
+trap 'echo "FAIL: unexpected command failure at line ${LINENO}" >&2; exit 1' ERR
 
 cd "$(dirname "$0")/.."
 PORT="${LAB_PORT:-21020}"
